@@ -28,6 +28,7 @@
 #include "FreeRTOS.h"
 #include "task.h"
 #include "queue.h"
+#include "debug.h"
 
 #include "commander.h"
 #include "crtp_commander.h"
@@ -82,6 +83,10 @@ void commanderSetSetpoint(setpoint_t *setpoint, int priority)
     setpoint->timestamp = xTaskGetTickCount();
     // This is a potential race but without effect on functionality
     xQueueOverwrite(setpointQueue, setpoint);
+   /* DEBUG_PRINT("SETPOINT: %.2f %.2f %.2f \n",
+                (double)setpoint->attitudeRate.pitch,
+                (double)setpoint->attitudeRate.roll,
+                (double)setpoint->attitudeRate.yaw);*/
     xQueueOverwrite(priorityQueue, &priority);
     if (priority > COMMANDER_PRIORITY_HIGHLEVEL) {
       // Stop the high-level planner so it will forget its current state

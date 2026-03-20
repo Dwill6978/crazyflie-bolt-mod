@@ -56,10 +56,17 @@
 #include "statsCnt.h"
 #include "static_mem.h"
 #include "rateSupervisor.h"
-
+#include "inttypes.h"
 static bool isInit;
 
 static uint32_t inToOutLatency;
+
+int testVar;
+
+// Fixed-wing servo output direction (+1 normal, -1 reversed)
+static int8_t servoRollSign = -1;
+static int8_t servoPitchSign = -1;
+static int8_t servoYawSign = 1;
 
 // State variables for the stabilizer
 static setpoint_t setpoint;
@@ -249,12 +256,34 @@ static void logCapWarning(const bool isCapped) {
   #endif
 }
 
-static void controlMotors(const control_t* control) {
+static int32_t toServoPwm(const int16_t axisCmd, const int8_t axisSign)
+{
+  // Map signed controller output around the servo center (32767)
+  const int32_t signedCmd = (axisSign < 0) ? -(int32_t)axisCmd : (int32_t)axisCmd;
+  int32_t pwm = 32767 + signedCmd;
+
+  if (pwm < 0) {
+    pwm = 0;
+  } else if (pwm > UINT16_MAX) {
+    pwm = UINT16_MAX;
+  }
+
+  return pwm;
+}
+
+static void controlMotors(const control_t* control, int testVar) {
   powerDistribution(control, &motorThrustUncapped);
   batteryCompensation(&motorThrustUncapped, &motorThrustBatCompUncapped);
   const bool isCapped = powerDistributionCap(&motorThrustBatCompUncapped, &motorPwm);
   logCapWarning(isCapped);
+  motorPwm.motors.m1 = toServoPwm(control->pitch, servoPitchSign);
+  motorPwm.motors.m2 = toServoPwm(control->roll, servoRollSign);
+  motorPwm.motors.m3 = toServoPwm(control->roll, servoRollSign);
+  motorPwm.motors.m4 = toServoPwm(control->yaw, servoYawSign);
   setMotorRatios(&motorPwm);
+  if (testVar%1000 == 0) {
+    //DEBUG_PRINT("Motor4 PWM: %.5d\n", motorPwm.motors.m4);
+  }
 }
 
 void rateSupervisorTask(void *pvParameters) {
@@ -284,7 +313,7 @@ void rateSupervisorTask(void *pvParameters) {
  * (ie. returning without modifying the output structure).
  */
 static void stabilizerTask(void* param)
-{
+{ testVar = 1;
   stabilizerStep_t stabilizerStep;
   uint32_t lastWakeTime;
   vTaskSetApplicationTaskTag(0, (void*)TASK_STABILIZER_ID_NBR);
@@ -309,6 +338,7 @@ static void stabilizerTask(void* param)
   STATIC_MEM_TASK_CREATE(rateSupervisorTask, rateSupervisorTask, RATE_SUPERVISOR_TASK_NAME, NULL, RATE_SUPERVISOR_TASK_PRI);
 
   while(1) {
+    
     // The sensor should unlock at 1kHz
     sensorsWaitDataReady();
 
@@ -332,6 +362,7 @@ static void stabilizerTask(void* param)
       }
       commanderGetSetpoint(&setpoint, &state);
 
+
       // Critical for safety, be careful if you modify this code!
       // Let the supervisor update it's view of the current situation
       supervisorUpdate(&sensorData, &setpoint, stabilizerStep);
@@ -339,16 +370,29 @@ static void stabilizerTask(void* param)
       // Let the collision avoidance module modify the setpoint, if needed
       collisionAvoidanceUpdateSetpoint(&setpoint, &sensorData, &state, stabilizerStep);
 
+      if (testVar%1000 == 0) {
+        //DEBUG_PRINT("Setpoint Pitch Rate: %.5f\n", (double)setpoint.attitudeRate.pitch);
+      }
+
       // Critical for safety, be careful if you modify this code!
       // Let the supervisor modify the setpoint to handle exceptional conditions
-      supervisorOverrideSetpoint(&setpoint);
+      //supervisorOverrideSetpoint(&setpoint);
 
       controller(&control, &setpoint, &sensorData, &state, stabilizerStep);
 
+      if (testVar%1000 == 0) {
+        testVar = 1;
+        //DEBUG_PRINT("Setpoint Pitch Rate: %.5f\n", (double)setpoint.attitudeRate.pitch);
+        //DEBUG_PRINT("State Pitch Rate: %.5f\n", (double)sensorData.gyro.y);
+        //DEBUG_PRINT("Control Pitch(M4) : %.5d\n", control.pitch);
+      }
+      else{
+        testVar++;
+      }
       // Critical for safety, be careful if you modify this code!
       // The supervisor will already set thrust to 0 in the setpoint if needed, but to be extra sure prevent motors from running.
-      if (areMotorsAllowedToRun) {
-        controlMotors(&control);
+      if (true){//areMotorsAllowedToRun) {
+        controlMotors(&control,testVar);
       } else {
         motorsStop();
       }
@@ -394,6 +438,21 @@ PARAM_ADD_CORE(PARAM_UINT8, estimator, &estimatorType)
  */
 PARAM_ADD_CORE(PARAM_UINT8, controller, &controllerType)
 PARAM_GROUP_STOP(stabilizer)
+
+PARAM_GROUP_START(fwServo)
+/**
+ * @brief Fixed-wing roll servo direction (+1 normal, -1 reversed)
+ */
+PARAM_ADD(PARAM_INT8 | PARAM_PERSISTENT, rollSign, &servoRollSign)
+/**
+ * @brief Fixed-wing pitch servo direction (+1 normal, -1 reversed)
+ */
+PARAM_ADD(PARAM_INT8 | PARAM_PERSISTENT, pitchSign, &servoPitchSign)
+/**
+ * @brief Fixed-wing yaw servo direction (+1 normal, -1 reversed)
+ */
+PARAM_ADD(PARAM_INT8 | PARAM_PERSISTENT, yawSign, &servoYawSign)
+PARAM_GROUP_STOP(fwServo)
 
 
 /**

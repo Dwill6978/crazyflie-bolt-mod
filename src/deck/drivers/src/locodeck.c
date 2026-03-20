@@ -30,10 +30,14 @@
  * locodeck.c: Dwm1000 deck driver.
  */
 
-#define DEBUG_MODULE "DWM"
+#define DEBUG_MODULE "DWM" 
 
 #include <stdint.h>
+#include "debug.h"
+#include <stdbool.h>
 #include <string.h>
+#include <string.h>
+#include <inttypes.h>
 #include "stm32fxxx.h"
 
 #include "FreeRTOS.h"
@@ -64,7 +68,6 @@
 // LOCO deck alternative IRQ and RESET pins(IO_2, IO_3) instead of default (RX1, TX1), leaving UART1 free for use
 #ifdef CONFIG_DECK_LOCODECK_USE_ALT_PINS
   #define GPIO_PIN_IRQ    DECK_GPIO_IO2
-
   #ifndef CONFIG_LOCODECK_ALT_PIN_RESET
   #define GPIO_PIN_RESET  DECK_GPIO_IO3
   #else
@@ -74,7 +77,7 @@
   #define EXTI_PortSource EXTI_PortSourceGPIOB
   #define EXTI_PinSource  EXTI_PinSource5
   #define EXTI_LineN      EXTI_Line5
-#else
+#else 
   #define GPIO_PIN_IRQ    DECK_GPIO_RX1
   #define GPIO_PIN_RESET  DECK_GPIO_TX1
   #define EXTI_PortSource EXTI_PortSourceGPIOC
@@ -490,7 +493,12 @@ static void dwm1000Init(DeckInfo *info)
   pinMode(CS_PIN, OUTPUT);
   pinMode(GPIO_PIN_RESET, OUTPUT);
   pinMode(GPIO_PIN_IRQ, INPUT);
-
+  #ifdef CONFIG_DECK_LOCODECK_USE_ALT_PINS
+  DEBUG_PRINT("Using %s pins for IRQ and RESET\n", CONFIG_DECK_LOCODECK_USE_ALT_PINS ? "alternative" : "default");
+  #else
+  DEBUG_PRINT("Using default pins for IRQ and RESET\n");
+  #endif
+  
   // Reset the DW1000 chip
   digitalWrite(GPIO_PIN_RESET, 0);
   vTaskDelay(M2T(10));
@@ -503,7 +511,10 @@ static void dwm1000Init(DeckInfo *info)
   int result = dwConfigure(dwm);
   if (result != 0) {
     isInit = false;
-    DEBUG_PRINT("Failed to configure DW1000!\r\n");
+    uint32_t ID  = dwGetDeviceId(dwm);
+    uint32_t ExpectedID = 0xdeca0130;
+    DEBUG_PRINT("Failed to configure DW1000! ID: 0x%08" PRIx32 "\r\n", ID);
+    DEBUG_PRINT("Expected ID: 0x%08" PRIx32 "\r\n", ExpectedID);
     return;
   }
 

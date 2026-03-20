@@ -144,7 +144,7 @@ void attitudeControllerCorrectRatePID(
 {
   pidSetDesired(&pidRollRate, rollRateDesired);
   rollOutput = saturateSignedInt16(pidUpdate(&pidRollRate, rollRateActual, false));
-
+  
   pidSetDesired(&pidPitchRate, pitchRateDesired);
   pitchOutput = saturateSignedInt16(pidUpdate(&pidPitchRate, pitchRateActual, false));
 
@@ -260,6 +260,10 @@ LOG_GROUP_STOP(pid_attitude)
  *  Log variables of attitude rate PID controller
  */
 LOG_GROUP_START(pid_rate)
+/**
+ * @brief Pitch Output
+ */
+LOG_ADD(LOG_FLOAT, PitchOutput, &pitchOutput)
 /**
  * @brief Proportional output roll rate
  */

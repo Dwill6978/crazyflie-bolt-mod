@@ -55,6 +55,7 @@ static float thrustToTorque = 0.005964552f;
 //          thrust is in Newtons (per rotor)
 static float pwmToThrustA = 0.091492681f;
 static float pwmToThrustB = 0.067673604f;
+float GliderMode = 1;
 
 int powerDistributionMotorType(uint32_t id)
 {
@@ -89,15 +90,24 @@ static uint16_t capMinThrust(float thrust, uint32_t minThrust) {
   return thrust;
 }
 
-static void powerDistributionLegacy(const control_t *control, motors_thrust_uncapped_t* motorThrustUncapped)
+static void powerDistributionLegacy(const control_t *control, motors_thrust_uncapped_t* motorThrustUncapped, float GliderMode)
 {
-  int16_t r = control->roll / 2.0f;
-  int16_t p = control->pitch / 2.0f;
+  if(GliderMode) {
+    
+    motorThrustUncapped->motors.m4 = control->pitch;
+    motorThrustUncapped->motors.m3 = control->roll;
+    motorThrustUncapped->motors.m1 = control->yaw;
+    motorThrustUncapped->motors.m2 = control->roll;
+  }
+  else{
+    int16_t r = control->roll / 2.0f;
+    int16_t p = control->pitch / 2.0f;
 
-  motorThrustUncapped->motors.m1 = control->thrust - r + p + control->yaw;
-  motorThrustUncapped->motors.m2 = control->thrust - r - p - control->yaw;
-  motorThrustUncapped->motors.m3 = control->thrust + r - p + control->yaw;
-  motorThrustUncapped->motors.m4 = control->thrust + r + p - control->yaw;
+    motorThrustUncapped->motors.m1 = control->thrust - r + p + control->yaw;
+    motorThrustUncapped->motors.m2 = control->thrust - r - p - control->yaw;
+    motorThrustUncapped->motors.m3 = control->thrust + r - p + control->yaw;
+    motorThrustUncapped->motors.m4 = control->thrust + r + p - control->yaw;
+   }
 }
 
 static void powerDistributionForceTorque(const control_t *control, motors_thrust_uncapped_t* motorThrustUncapped) {
@@ -133,7 +143,7 @@ void powerDistribution(const control_t *control, motors_thrust_uncapped_t* motor
 {
   switch (control->controlMode) {
     case controlModeLegacy:
-      powerDistributionLegacy(control, motorThrustUncapped);
+      powerDistributionLegacy(control, motorThrustUncapped,GliderMode);
       break;
     case controlModeForceTorque:
       powerDistributionForceTorque(control, motorThrustUncapped);
@@ -206,6 +216,7 @@ PARAM_GROUP_START(powerDist)
  * common value is between 3000 - 6000.
  */
 PARAM_ADD_CORE(PARAM_UINT32 | PARAM_PERSISTENT, idleThrust, &idleThrust)
+PARAM_ADD(PARAM_FLOAT | PARAM_PERSISTENT, gliderMode, &GliderMode)
 PARAM_GROUP_STOP(powerDist)
 
 /**

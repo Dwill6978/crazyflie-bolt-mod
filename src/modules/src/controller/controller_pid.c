@@ -119,6 +119,8 @@ void controllerPid(control_t *control, const setpoint_t *setpoint,
       rateDesired.pitch = setpoint->attitudeRate.pitch;
       attitudeControllerResetPitchAttitudePID(state->attitude.pitch);
     }
+    rateDesired.yaw = setpoint->attitudeRate.yaw;
+   
 
     // TODO: Investigate possibility to subtract gyro drift.
     attitudeControllerCorrectRatePID(sensors->gyro.x, -sensors->gyro.y, sensors->gyro.z,
@@ -144,10 +146,10 @@ void controllerPid(control_t *control, const setpoint_t *setpoint,
 
   if (control->thrust == 0)
   {
-    control->thrust = 0;
-    control->roll = 0;
-    control->pitch = 0;
-    control->yaw = 0;
+    //control->thrust = 0;
+   // control->roll = 0;
+    //control->pitch = 0;
+    //control->yaw = 0;
 
     cmd_thrust = control->thrust;
     cmd_roll = control->roll;

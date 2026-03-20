@@ -240,6 +240,22 @@ void motorsInit(const MotorPerifDef** motorMapSelect)
 
   for (i = 0; i < NBR_OF_MOTORS; i++)
   {
+
+    // Calculate tick duration in seconds
+    double tickDuration = 1.0 / (TIM_CLOCK_HZ / (motorMap[i]->timPrescaler + 1));
+    
+    // Convert timPeriod to milliseconds
+    double timPeriod_ms = motorMap[i]->timPeriod * tickDuration * 1000;
+
+    // Print the converted period in milliseconds
+    DEBUG_PRINT("Motor %lu: Timer=%lu, Period=%.2f ms, Prescaler=%lu\n", 
+                (unsigned long)i, 
+                (unsigned long)motorMap[i]->tim, 
+                timPeriod_ms, 
+                (unsigned long)motorMap[i]->timPrescaler);
+
+
+    
     //Clock the gpio and the timers
     MOTORS_RCC_GPIO_CMD(motorMap[i]->gpioPerif, ENABLE);
     MOTORS_RCC_GPIO_CMD(motorMap[i]->gpioPowerswitchPerif, ENABLE);
@@ -501,6 +517,7 @@ void motorsSetRatio(uint32_t id, uint16_t ithrust)
     else if (motorSetEnable == 1)
     {
       ratio = motorPowerSet[id];
+      //DEBUG_PRINT("Setting motor %lu to %u\n", id, ratio);
     }
 
     motor_ratios[id] = ratio;

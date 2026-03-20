@@ -26,6 +26,8 @@
  */
 
 // CF2.x connector M1, PA1, TIM2_CH2
+#include "motors.h"
+
 static const MotorPerifDef MOTORS_PA1_TIM2_CH2_BRUSHED =
 {
     .drvType       = BRUSHED,
@@ -606,8 +608,8 @@ static const MotorPerifDef MOTORS_PB5_TIM3_CH2_BRUSHLESS_OD =
     .tim           = TIM3,
     .timPolarity   = TIM_OCPolarity_High,
     .timDbgStop    = DBGMCU_TIM3_STOP,
-    .timPeriod     = MOTORS_BL_PWM_PERIOD,
-    .timPrescaler  = MOTORS_BL_PWM_PRESCALE,
+    .timPeriod     = SERVO_BL_PWM_PERIOD,
+    .timPrescaler  = SERVO_BL_PWM_PRESCALE,
     .setCompare    = TIM_SetCompare2,
     .getCompare    = TIM_GetCapture2,
     .ocInit        = TIM_OC2Init,

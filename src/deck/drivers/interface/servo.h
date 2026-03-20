@@ -54,7 +54,7 @@ bool servoTest(void);
  * @brief Set servo angle.
  * @param: angle: desired servo angle in degrees
  */
-void servoSetAngle(uint8_t angle);
+void servoSetAngle(uint16_t angle);
 
 /**
  * Servo angle parameter callback. When servo angle is changed, call
@@ -66,6 +66,6 @@ void servoAngleCallBack(void);
  * Saturate servo angle. Min is 0, max is defined by parameter 'servoRange'
  * @param angle: pointer to desired angle
  * */
-uint8_t saturateAngle(uint8_t angle);
+uint16_t saturateAngle(uint16_t angle);
 
 #endif /* __SERVO_H__ */

@@ -42,8 +42,8 @@
 #include "param.h"
 #include "deck.h"
 
-static uint16_t servo_MIN_us = 1000;
-static uint16_t servo_MAX_us = 2000;
+static uint16_t servo_MIN_us = 125;
+static uint16_t servo_MAX_us = 250;
 
 #include "servo.h"
 
@@ -59,10 +59,16 @@ extern const MotorPerifDef* servoMapRX2;
 extern const MotorPerifDef* servoMapTX2;
 extern const MotorPerifDef* servoMapMOSI;
 
+/* Private functions */
+static uint16_t motorsBLConv16ToBits(uint16_t bits)
+{
+  return (SERVO_BL_PWM_CNT_FOR_HIGH + ((bits * SERVO_BL_PWM_CNT_FOR_HIGH) / 0xFFFF));
+}
+
 /* Public functions */
-static uint8_t servo_idle = 90;
-static uint8_t s_servo_angle;
-static uint8_t servo_range = 180; // in degrees
+static uint16_t servo_idle = 0; // No Signal to motor in idle
+static uint16_t s_servo_angle;
+static uint16_t servo_range = 65535; // Max Motor PWM value
 
 void servoMapInit(const MotorPerifDef* servoMapSelect)
 {
@@ -88,8 +94,8 @@ void servoMapInit(const MotorPerifDef* servoMapSelect)
   GPIO_PinAFConfig(servoMap->gpioPort, servoMap->gpioPinSource, servoMap->gpioAF);
 
   //Timer configuration
-  TIM_TimeBaseStructure.TIM_Period = SERVO_PWM_PERIOD;
-  TIM_TimeBaseStructure.TIM_Prescaler = SERVO_PWM_PRESCALE;
+  TIM_TimeBaseStructure.TIM_Period = SERVO_BL_PWM_PERIOD;
+  TIM_TimeBaseStructure.TIM_Prescaler = SERVO_BL_PWM_PRESCALE;
   TIM_TimeBaseStructure.TIM_ClockDivision = 0;
   TIM_TimeBaseStructure.TIM_CounterMode = TIM_CounterMode_Up;
   TIM_TimeBaseStructure.TIM_RepetitionCounter = 0;
@@ -113,6 +119,21 @@ void servoMapInit(const MotorPerifDef* servoMapSelect)
 
   //Enable the timer
   TIM_Cmd(servoMap->tim, ENABLE);
+
+ // Calculate tick duration in seconds
+    double tickDuration = 1.0 / (TIM_CLOCK_HZ / (servoMap->timPrescaler + 1));
+    
+    // Convert timPeriod to milliseconds
+    double timPeriod_ms = servoMap->timPeriod * tickDuration * 1000;
+
+    // Print the converted period in milliseconds
+    DEBUG_PRINT("SERVO: Timer=%lu, Period=%.2f ms, Prescaler=%lu\n",  
+                (unsigned long)servoMap->tim, 
+                timPeriod_ms, 
+                (unsigned long)servoMap->timPrescaler);
+
+
+
 }
 
 void servoInit()
@@ -157,22 +178,23 @@ bool servoTest(void)
   return isInit;
 }
 
-void servoSetAngle(uint8_t angle)
+void servoSetAngle(uint16_t angle)
 {
   // set CCR register
   // Duty% = CCR/ARR*100, so CCR = Duty%/100 * ARR
 
-  double pulse_length_us = (double)(angle) / servo_range * (servo_MAX_us - servo_MIN_us) + servo_MIN_us;
-  double pulse_length_s = pulse_length_us / 1000000;
-  const uint32_t ccr_val = (uint32_t)(pulse_length_s * SERVO_PWM_PERIOD * SERVO_PWM_FREQUENCY_HZ);
-  servoMap->setCompare(servoMap->tim, ccr_val);
+  //double pulse_length_us = (double)(angle) / servo_range * (servo_MAX_us - servo_MIN_us) + servo_MIN_us;
+  //double pulse_length_s = pulse_length_us / 1000000;
+  //const uint32_t ccr_val = (uint32_t)(pulse_length_s * SERVO_PWM_PERIOD * SERVO_PWM_FREQUENCY_HZ);
+  uint16_t ratio = angle;
+  servoMap->setCompare(servoMap->tim, motorsBLConv16ToBits(ratio));
   
-  #ifdef DEBUG_SERVO
-    DEBUG_PRINT("Set Angle: %u deg, pulse width: %f us \n", angle, pulse_length_us);
-  #endif
+  //#ifdef DEBUG_SERVO
+    DEBUG_PRINT("Set Ratio: %u /65535 \n", angle);
+  //#endif
 }
 
-uint8_t saturateAngle(uint8_t angle)
+uint16_t saturateAngle(uint16_t angle)
 {
   if (angle > servo_range) {
     return servo_range;
@@ -246,14 +268,14 @@ PARAM_ADD(PARAM_UINT16 | PARAM_PERSISTENT, servoMAXus, &servo_MAX_us)
 /**
  * @brief Servo range, i.e. angle between the min and max positions (in degrees)
  */
-PARAM_ADD(PARAM_UINT8 | PARAM_PERSISTENT, servoRange, &servo_range)
+PARAM_ADD(PARAM_UINT16 | PARAM_PERSISTENT, servoRange, &servo_range)
 /**
  * @brief Servo idle (startup) angular position (in degrees, min = 0, max = servoRange)
  */
-PARAM_ADD(PARAM_UINT8 | PARAM_PERSISTENT, servoIdle, &servo_idle)
+PARAM_ADD(PARAM_UINT16 | PARAM_PERSISTENT, servoIdle, &servo_idle)
 /**
  * @brief Servo angular position (in degrees, min = 0, max = servoRange)
  */
-PARAM_ADD_WITH_CALLBACK(PARAM_UINT8 , servoAngle, &s_servo_angle, &servoAngleCallBack)
+PARAM_ADD_WITH_CALLBACK(PARAM_UINT16 , servoAngle, &s_servo_angle, &servoAngleCallBack)
 
 PARAM_GROUP_STOP(servo)
