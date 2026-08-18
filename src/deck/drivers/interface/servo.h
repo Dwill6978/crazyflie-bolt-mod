@@ -57,6 +57,16 @@ bool servoTest(void);
 void servoSetAngle(uint16_t angle);
 
 /**
+ * @brief Set servo angle without any debug printing.
+ *
+ * Identical to servoSetAngle() but omits the DEBUG_PRINT, so it is safe to call
+ * at the control-loop rate (used by the manual fast-override path to drive the
+ * propulsion ESC every stabilizer tick).
+ * @param angle desired servo angle / ESC value (0..servoRange)
+ */
+void servoSetAngleFast(uint16_t angle);
+
+/**
  * Servo angle parameter callback. When servo angle is changed, call
  * function to change servo angle automatically
  *  */
@@ -67,5 +77,13 @@ void servoAngleCallBack(void);
  * @param angle: pointer to desired angle
  * */
 uint16_t saturateAngle(uint16_t angle);
+
+/**
+ * Force the propulsion ESC/servo output to its idle (off) value and clear the
+ * last commanded angle. Used as a radio-link failsafe so that a lost connection
+ * can never leave the motor spinning. Safe to call at the control-loop rate
+ * (does not print).
+ */
+void servoFailsafeIdle(void);
 
 #endif /* __SERVO_H__ */

@@ -69,6 +69,42 @@ static uint16_t motorsBLConv16ToBits(uint16_t bits)
 static uint16_t servo_idle = 0; // No Signal to motor in idle
 static uint16_t s_servo_angle;
 static uint16_t servo_range = 65535; // Max Motor PWM value
+static uint8_t servo_signal_mode = 0;        // 0: PWM, 1: DSHOT
+static uint8_t servo_signal_mode_active = 0; // Effective mode after capability checks
+static bool dshotFallbackWarned = false;
+
+#define SERVO_SIGNAL_MODE_PWM   0
+#define SERVO_SIGNAL_MODE_DSHOT 1
+
+static void servoSignalModeApply(void)
+{
+  if (servo_signal_mode == SERVO_SIGNAL_MODE_DSHOT) {
+#ifdef CONFIG_MOTORS_ESC_PROTOCOL_DSHOT
+    servo_signal_mode_active = SERVO_SIGNAL_MODE_DSHOT;
+#else
+    servo_signal_mode_active = SERVO_SIGNAL_MODE_PWM;
+    DEBUG_PRINT("DSHOT selected in param but DSHOT build option is disabled, using PWM\n");
+#endif
+  } else {
+    servo_signal_mode_active = SERVO_SIGNAL_MODE_PWM;
+  }
+}
+
+static void servoSetAnglePwm(uint16_t ratio)
+{
+  servoMap->setCompare(servoMap->tim, motorsBLConv16ToBits(ratio));
+}
+
+static void servoSetAngleDshot(uint16_t ratio)
+{
+  (void)ratio;
+  // Placeholder: full DSHOT generation/telemetry RX will be added next.
+  if (!dshotFallbackWarned) {
+    DEBUG_PRINT("DSHOT mode selected, using PWM fallback until DSHOT backend is implemented\n");
+    dshotFallbackWarned = true;
+  }
+  servoSetAnglePwm(ratio);
+}
 
 void servoMapInit(const MotorPerifDef* servoMapSelect)
 {
@@ -161,11 +197,12 @@ void servoInit()
     servoMapInit(servoMapTX2);
     DEBUG_PRINT("Init on TX2 [OK]\n"); // not working on Bolt 1.1...
   #else
-    isInit = false
+    isInit = false;
     DEBUG_PRINT("Failed to configure servo pin!\n");
     return;
   #endif
   
+  servoSignalModeApply();
   servoSetAngle(saturateAngle(servo_idle));
 
   s_servo_angle = servo_idle;
@@ -187,7 +224,11 @@ void servoSetAngle(uint16_t angle)
   //double pulse_length_s = pulse_length_us / 1000000;
   //const uint32_t ccr_val = (uint32_t)(pulse_length_s * SERVO_PWM_PERIOD * SERVO_PWM_FREQUENCY_HZ);
   uint16_t ratio = angle;
-  servoMap->setCompare(servoMap->tim, motorsBLConv16ToBits(ratio));
+  if (servo_signal_mode_active == SERVO_SIGNAL_MODE_DSHOT) {
+    servoSetAngleDshot(ratio);
+  } else {
+    servoSetAnglePwm(ratio);
+  }
   
   //#ifdef DEBUG_SERVO
     DEBUG_PRINT("Set Ratio: %u /65535 \n", angle);
@@ -208,8 +249,45 @@ uint16_t saturateAngle(uint16_t angle)
 
 }
 
+void servoFailsafeIdle(void)
+{
+  // Drive the propulsion ESC/servo to its idle (off) value and reset the last
+  // commanded angle, so a dropped radio link cannot leave the motor spinning.
+  // Called from the stabilizer loop while the link is down, so unlike
+  // servoSetAngle() it deliberately avoids DEBUG_PRINT.
+  const uint16_t idle = saturateAngle(servo_idle);
+  s_servo_angle = servo_idle;
+  if (servo_signal_mode_active == SERVO_SIGNAL_MODE_DSHOT) {
+    servoSetAngleDshot(idle);
+  } else {
+    servoSetAnglePwm(idle);
+  }
+}
+
+void servoSetAngleFast(uint16_t angle)
+{
+  // Print-free servo update for the manual fast-override path, which drives the
+  // propulsion ESC directly from the stabilizer loop (up to 1 kHz). Unlike
+  // servoSetAngle() this never calls DEBUG_PRINT, so it will not flood the debug
+  // console or stall the control loop. Keeps s_servo_angle in sync so a later
+  // param read / failsafe sees the last commanded value.
+  const uint16_t ratio = saturateAngle(angle);
+  s_servo_angle = ratio;
+  if (servo_signal_mode_active == SERVO_SIGNAL_MODE_DSHOT) {
+    servoSetAngleDshot(ratio);
+  } else {
+    servoSetAnglePwm(ratio);
+  }
+}
+
 void servoAngleCallBack(void)
 {
+  servoSetAngle(saturateAngle(s_servo_angle));
+}
+
+void servoSignalModeCallBack(void)
+{
+  servoSignalModeApply();
   servoSetAngle(saturateAngle(s_servo_angle));
 }
 
@@ -277,5 +355,13 @@ PARAM_ADD(PARAM_UINT16 | PARAM_PERSISTENT, servoIdle, &servo_idle)
  * @brief Servo angular position (in degrees, min = 0, max = servoRange)
  */
 PARAM_ADD_WITH_CALLBACK(PARAM_UINT16 , servoAngle, &s_servo_angle, &servoAngleCallBack)
+/**
+ * @brief Signal mode: 0 = PWM, 1 = DSHOT (falls back to PWM if unavailable)
+ */
+PARAM_ADD_WITH_CALLBACK(PARAM_UINT8 | PARAM_PERSISTENT, signalMode, &servo_signal_mode, &servoSignalModeCallBack)
+/**
+ * @brief Active signal mode after runtime/build checks: 0 = PWM, 1 = DSHOT
+ */
+PARAM_ADD(PARAM_UINT8 | PARAM_RONLY, signalModeActive, &servo_signal_mode_active)
 
 PARAM_GROUP_STOP(servo)

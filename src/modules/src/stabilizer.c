@@ -42,13 +42,20 @@
 
 #include "sensors.h"
 #include "commander.h"
+#include "crtp.h"
+#include "crtp_commander.h"
 #include "crtp_commander_high_level.h"
 #include "crtp_localization_service.h"
+#ifdef CONFIG_DECK_SERVO
+#include "servo.h"
+#endif
 #include "controller.h"
 #include "power_distribution.h"
 #include "collision_avoidance.h"
 #include "health.h"
 #include "supervisor.h"
+
+#include "filter.h"
 
 #include "estimator.h"
 #include "usddeck.h"
@@ -77,6 +84,43 @@ static control_t control;
 static motors_thrust_uncapped_t motorThrustUncapped;
 static motors_thrust_uncapped_t motorThrustBatCompUncapped;
 static motors_thrust_pwm_t motorPwm;
+
+// Actuator output low-pass filter (helps reduce high-frequency servo oscillations)
+static uint8_t actuatorLpfEnable = 0;              // 0=off, 1=on
+static float actuatorLpfCutoffHz = 25.0f;          // Hz
+static lpf2pData actuatorLpf[STABILIZER_NR_OF_MOTORS];
+static bool actuatorLpfInitialized = false;
+static bool actuatorLpfNeedsReset = true;
+
+// Per-surface trim parameters: servo center each control surface actuates around
+static uint16_t trimRoll  = 32767;
+static uint16_t trimPitch = 32767;
+static uint16_t trimYaw   = 32767;
+
+// Fixed-wing servo mixer map: which control surface each motor channel (M1-M4)
+// drives. 0 = unused (held at hardware center), 1 = roll/aileron,
+// 2 = pitch/elevator, 3 = yaw/rudder. Defaults reproduce the legacy hardcoded
+// mixer (M1/M4 = ailerons, M2 = elevator, M3 = rudder).
+static uint8_t surfM1 = 1;
+static uint8_t surfM2 = 2;
+static uint8_t surfM3 = 3;
+static uint8_t surfM4 = 1;
+
+// Per-channel command invert (0 = normal, 1 = reversed), applied on top of the
+// per-surface base direction (servo{Roll,Pitch,Yaw}Sign). Defaults reproduce
+// the legacy mixer: M3 (rudder) and M4 (opposing aileron) were reversed.
+static uint8_t invM1 = 0;
+static uint8_t invM2 = 0;
+static uint8_t invM3 = 1;
+static uint8_t invM4 = 1;
+
+// Manual fast-override (streamed raw motor/servo command on the setpoint channel).
+// If no manual packet arrives within manualOverrideTimeoutMs the stabilizer
+// reverts to the normal controller output and cuts propulsion, so a lost link or
+// closed GUI can never latch the motors on. manualOverrideActive is a read-only
+// log flag: 1 while a fresh manual command is driving the outputs.
+static uint16_t manualOverrideTimeoutMs = 500;
+static uint8_t manualOverrideActive = 0;
 
 // For scratch storage - never logged or passed to other subsystems.
 static setpoint_t tempSetpoint;
@@ -206,6 +250,7 @@ bool stabilizerTest(void)
   pass &= stateEstimatorTest();
   pass &= controllerTest();
   pass &= powerDistributionTest();
+  
   pass &= motorsTest();
   pass &= collisionAvoidanceTest();
 
@@ -224,10 +269,42 @@ static void batteryCompensation(const motors_thrust_uncapped_t* motorThrustUncap
 
 static void setMotorRatios(const motors_thrust_pwm_t* motorPwm)
 {
-  motorsSetRatio(MOTOR_M1, motorPwm->motors.m1);
-  motorsSetRatio(MOTOR_M2, motorPwm->motors.m2);
-  motorsSetRatio(MOTOR_M3, motorPwm->motors.m3);
-  motorsSetRatio(MOTOR_M4, motorPwm->motors.m4);
+  uint16_t m[STABILIZER_NR_OF_MOTORS] = {
+    motorPwm->motors.m1,
+    motorPwm->motors.m2,
+    motorPwm->motors.m3,
+    motorPwm->motors.m4,
+  };
+
+  if (actuatorLpfEnable && actuatorLpfCutoffHz > 0.0f) {
+    if (!actuatorLpfInitialized) {
+      for (int i = 0; i < STABILIZER_NR_OF_MOTORS; i++) {
+        lpf2pInit(&actuatorLpf[i], 1000.0f, actuatorLpfCutoffHz);
+      }
+      actuatorLpfInitialized = true;
+      actuatorLpfNeedsReset = true;
+    }
+
+    for (int i = 0; i < STABILIZER_NR_OF_MOTORS; i++) {
+      const float in = (float)m[i];
+      float out = actuatorLpfNeedsReset ? lpf2pReset(&actuatorLpf[i], in) : lpf2pApply(&actuatorLpf[i], in);
+      if (out < 0.0f) {
+        out = 0.0f;
+      } else if (out > (float)UINT16_MAX) {
+        out = (float)UINT16_MAX;
+      }
+      m[i] = (uint16_t)out;
+    }
+    actuatorLpfNeedsReset = false;
+  } else {
+    actuatorLpfInitialized = false;
+    actuatorLpfNeedsReset = true;
+  }
+
+  motorsSetRatio(MOTOR_M1, m[0]);
+  motorsSetRatio(MOTOR_M2, m[1]);
+  motorsSetRatio(MOTOR_M3, m[2]);
+  motorsSetRatio(MOTOR_M4, m[3]);
 }
 
 static void updateStateEstimatorAndControllerTypes() {
@@ -256,11 +333,11 @@ static void logCapWarning(const bool isCapped) {
   #endif
 }
 
-static int32_t toServoPwm(const int16_t axisCmd, const int8_t axisSign)
+static int32_t toServoPwm(const int16_t axisCmd, const int8_t axisSign, const uint16_t trim)
 {
-  // Map signed controller output around the servo center (32767)
+  // Map signed controller output around this surface's trim value
   const int32_t signedCmd = (axisSign < 0) ? -(int32_t)axisCmd : (int32_t)axisCmd;
-  int32_t pwm = 32767 + signedCmd;
+  int32_t pwm = (int32_t)trim + signedCmd;
 
   if (pwm < 0) {
     pwm = 0;
@@ -271,15 +348,64 @@ static int32_t toServoPwm(const int16_t axisCmd, const int8_t axisSign)
   return pwm;
 }
 
+// Resolve one motor channel's servo PWM from its assigned control surface and
+// optional per-channel invert. Surface codes match fwSurfMap.* params:
+//   0 = unused, 1 = roll/aileron, 2 = pitch/elevator, 3 = yaw/rudder.
+static int32_t channelServoPwm(const control_t* control, const uint8_t surface, const uint8_t invert)
+{
+  int16_t axisCmd;
+  int8_t axisSign;
+  uint16_t trim;
+  switch (surface) {
+    case 1:  axisCmd = control->roll;  axisSign = servoRollSign;  trim = trimRoll;  break;
+    case 2:  axisCmd = control->pitch; axisSign = servoPitchSign; trim = trimPitch; break;
+    case 3:  axisCmd = control->yaw;   axisSign = servoYawSign;   trim = trimYaw;   break;
+    default: return (int32_t)UINT16_MAX / 2;  // unused: hold at hardware center
+  }
+  if (invert) {
+    axisSign = (int8_t)-axisSign;
+  }
+  return toServoPwm(axisCmd, axisSign, trim);
+}
+
 static void controlMotors(const control_t* control, int testVar) {
   powerDistribution(control, &motorThrustUncapped);
   batteryCompensation(&motorThrustUncapped, &motorThrustBatCompUncapped);
   const bool isCapped = powerDistributionCap(&motorThrustBatCompUncapped, &motorPwm);
   logCapWarning(isCapped);
-  motorPwm.motors.m1 = toServoPwm(control->pitch, servoPitchSign);
-  motorPwm.motors.m2 = toServoPwm(control->roll, servoRollSign);
-  motorPwm.motors.m3 = toServoPwm(control->roll, servoRollSign);
-  motorPwm.motors.m4 = toServoPwm(control->yaw, servoYawSign);
+  // Fixed-wing servo mixer: each channel drives its assigned surface (surfM*),
+  // with an optional per-channel invert (invM*). See fwSurfMap.* params.
+  motorPwm.motors.m1 = channelServoPwm(control, surfM1, invM1);
+  motorPwm.motors.m2 = channelServoPwm(control, surfM2, invM2);
+  motorPwm.motors.m3 = channelServoPwm(control, surfM3, invM3);
+  motorPwm.motors.m4 = channelServoPwm(control, surfM4, invM4);
+
+  // Manual fast-override: when the GUI is streaming raw motor/servo commands on
+  // the setpoint channel, drive the four channels directly from them (bypassing
+  // the controller mix) and command the propulsion ESC. Auto-expires on the
+  // freshness timeout; on expiry we cut propulsion to idle immediately so the
+  // motor never coasts on a stale command (the surfaces revert to the controller
+  // output, which with a neutral setpoint damps the aircraft into a glide).
+  uint16_t manM[4];
+  uint16_t manServo;
+  if (crtpCommanderManualMotorGet(manM, &manServo, M2T(manualOverrideTimeoutMs))) {
+    motorPwm.motors.m1 = manM[0];
+    motorPwm.motors.m2 = manM[1];
+    motorPwm.motors.m3 = manM[2];
+    motorPwm.motors.m4 = manM[3];
+    manualOverrideActive = 1;
+#ifdef CONFIG_DECK_SERVO
+    servoSetAngleFast(manServo);
+#endif
+  } else {
+    if (manualOverrideActive) {
+#ifdef CONFIG_DECK_SERVO
+      servoFailsafeIdle();  // stream went stale: cut propulsion immediately
+#endif
+    }
+    manualOverrideActive = 0;
+  }
+
   setMotorRatios(&motorPwm);
   if (testVar%1000 == 0) {
     //DEBUG_PRINT("Motor4 PWM: %.5d\n", motorPwm.motors.m4);
@@ -378,6 +504,39 @@ static void stabilizerTask(void* param)
       // Let the supervisor modify the setpoint to handle exceptional conditions
       //supervisorOverrideSetpoint(&setpoint);
 
+      // Critical for safety, be careful if you modify this code!
+      // Radio-link failsafe. Without a live link to the dongle the propulsion
+      // motor must not run, and the aircraft should hold a steady neutral glide
+      // instead of continuing the last pilot command. crtpIsConnected() goes
+      // false ~1 s after radio packets stop (dongle off, out of range, or never
+      // linked), so this also keeps the motor from spinning before a link is up.
+      if (!crtpIsConnected()) {
+        // Zero-rate stabilized setpoint: cancel all pilot rate/attitude/position
+        // commands and cut thrust. In velocity (rate) mode the rate controller
+        // drives the body rates to zero, so the control surfaces damp out
+        // rotation and the glider settles into a steady glide rather than
+        // holding the last stick input.
+        setpoint.mode.x = modeDisable;
+        setpoint.mode.y = modeDisable;
+        setpoint.mode.z = modeDisable;
+        setpoint.mode.quat = modeDisable;
+        setpoint.mode.roll = modeVelocity;
+        setpoint.mode.pitch = modeVelocity;
+        setpoint.mode.yaw = modeVelocity;
+        setpoint.attitude.roll = 0.0f;
+        setpoint.attitude.pitch = 0.0f;
+        setpoint.attitudeRate.roll = 0.0f;
+        setpoint.attitudeRate.pitch = 0.0f;
+        setpoint.attitudeRate.yaw = 0.0f;
+        setpoint.thrust = 0.0f;
+#ifdef CONFIG_DECK_SERVO
+        // The propulsion ESC lives on the servo channel (servo.servoAngle),
+        // outside the control-surface path, so cutting setpoint.thrust does not
+        // stop it -- force it to idle directly.
+        servoFailsafeIdle();
+#endif
+      }
+
       controller(&control, &setpoint, &sensorData, &state, stabilizerStep);
 
       if (testVar%1000 == 0) {
@@ -437,6 +596,20 @@ PARAM_ADD_CORE(PARAM_UINT8, estimator, &estimatorType)
  * @brief Controller type Auto select(0), PID(1), Mellinger(2), INDI(3), Brescianini(4), Lee(5) (Default: 0)
  */
 PARAM_ADD_CORE(PARAM_UINT8, controller, &controllerType)
+
+/**
+ *  @brief Roll (aileron) servo trim: center M1/M4 actuate around (Default: 32767)
+ */
+PARAM_ADD_CORE(PARAM_UINT16 | PARAM_PERSISTENT, trimRoll, &trimRoll)
+/**
+ *  @brief Pitch (elevator) servo trim: center M2 actuates around (Default: 32767)
+ */
+PARAM_ADD_CORE(PARAM_UINT16 | PARAM_PERSISTENT, trimPitch, &trimPitch)
+/**
+ *  @brief Yaw (rudder) servo trim: center M3 actuates around (Default: 32767)
+ */
+PARAM_ADD_CORE(PARAM_UINT16 | PARAM_PERSISTENT, trimYaw, &trimYaw)
+
 PARAM_GROUP_STOP(stabilizer)
 
 PARAM_GROUP_START(fwServo)
@@ -453,6 +626,83 @@ PARAM_ADD(PARAM_INT8 | PARAM_PERSISTENT, pitchSign, &servoPitchSign)
  */
 PARAM_ADD(PARAM_INT8 | PARAM_PERSISTENT, yawSign, &servoYawSign)
 PARAM_GROUP_STOP(fwServo)
+
+/**
+ * Fixed-wing servo mixer map: assign each motor channel (M1-M4) to a control
+ * surface and optionally reverse its direction. Surface codes:
+ *   0 = unused, 1 = roll/aileron, 2 = pitch/elevator, 3 = yaw/rudder.
+ */
+PARAM_GROUP_START(fwSurfMap)
+/**
+ * @brief M1 control-surface assignment (0=unused,1=aileron,2=elevator,3=rudder) (Default: 1)
+ */
+PARAM_ADD(PARAM_UINT8 | PARAM_PERSISTENT, m1Surf, &surfM1)
+/**
+ * @brief M2 control-surface assignment (0=unused,1=aileron,2=elevator,3=rudder) (Default: 2)
+ */
+PARAM_ADD(PARAM_UINT8 | PARAM_PERSISTENT, m2Surf, &surfM2)
+/**
+ * @brief M3 control-surface assignment (0=unused,1=aileron,2=elevator,3=rudder) (Default: 3)
+ */
+PARAM_ADD(PARAM_UINT8 | PARAM_PERSISTENT, m3Surf, &surfM3)
+/**
+ * @brief M4 control-surface assignment (0=unused,1=aileron,2=elevator,3=rudder) (Default: 1)
+ */
+PARAM_ADD(PARAM_UINT8 | PARAM_PERSISTENT, m4Surf, &surfM4)
+/**
+ * @brief Invert M1 command direction (0=normal, 1=reversed) (Default: 0)
+ */
+PARAM_ADD(PARAM_UINT8 | PARAM_PERSISTENT, m1Inv, &invM1)
+/**
+ * @brief Invert M2 command direction (0=normal, 1=reversed) (Default: 0)
+ */
+PARAM_ADD(PARAM_UINT8 | PARAM_PERSISTENT, m2Inv, &invM2)
+/**
+ * @brief Invert M3 command direction (0=normal, 1=reversed) (Default: 1)
+ */
+PARAM_ADD(PARAM_UINT8 | PARAM_PERSISTENT, m3Inv, &invM3)
+/**
+ * @brief Invert M4 command direction (0=normal, 1=reversed) (Default: 1)
+ */
+PARAM_ADD(PARAM_UINT8 | PARAM_PERSISTENT, m4Inv, &invM4)
+PARAM_GROUP_STOP(fwSurfMap)
+
+static void actuatorLpfUpdateConfig(void)
+{
+  // Re-init on next use (safe even if called before filters are first used)
+  actuatorLpfInitialized = false;
+  actuatorLpfNeedsReset = true;
+}
+
+static void actuatorLpfParamCallback(void)
+{
+  actuatorLpfUpdateConfig();
+}
+
+
+PARAM_GROUP_START(fwActLpf)
+/**
+ * @brief Enable low-pass filtering on actuator outputs (0=off, 1=on)
+ */
+PARAM_ADD_WITH_CALLBACK(PARAM_UINT8 | PARAM_PERSISTENT, enable, &actuatorLpfEnable, &actuatorLpfParamCallback)
+/**
+ * @brief Output LPF cutoff frequency in Hz (applied at 1kHz loop rate)
+ */
+PARAM_ADD_WITH_CALLBACK(PARAM_FLOAT | PARAM_PERSISTENT, cutoffHz, &actuatorLpfCutoffHz, &actuatorLpfParamCallback)
+PARAM_GROUP_STOP(fwActLpf)
+
+/**
+ * Manual fast-override: direct raw motor/servo control streamed on the setpoint
+ * channel (commander-fast path). See manualMotorType in crtp_commander_generic.c.
+ */
+PARAM_GROUP_START(fwManual)
+/**
+ * @brief Freshness timeout for streamed manual commands [ms]. If no manual packet
+ * arrives within this window the stabilizer reverts to the controller and cuts
+ * propulsion. (Default: 500)
+ */
+PARAM_ADD(PARAM_UINT16 | PARAM_PERSISTENT, timeoutMs, &manualOverrideTimeoutMs)
+PARAM_GROUP_STOP(fwManual)
 
 
 /**
@@ -612,6 +862,10 @@ STATS_CNT_RATE_LOG_ADD(rtStab, &stabilizerRate)
  *    Note: Used for debugging but could also be used as a system test
  */
 LOG_ADD(LOG_UINT32, intToOut, &inToOutLatency)
+/**
+ * @brief 1 while a fresh streamed manual override command is driving the outputs
+ */
+LOG_ADD(LOG_UINT8, manualOvr, &manualOverrideActive)
 LOG_GROUP_STOP(stabilizer)
 
 /**

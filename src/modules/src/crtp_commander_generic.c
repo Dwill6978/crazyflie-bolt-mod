@@ -35,6 +35,7 @@
 #include "num.h"
 #include "quatcompress.h"
 #include "FreeRTOS.h"
+#include "task.h"
 
 /* The generic commander format contains a packet type and data that has to be
  * decoded into a setpoint_t structure. The aim is to make it future-proof
@@ -74,6 +75,7 @@ enum packet_type {
   velocityWorldType       = 8,
   zDistanceType           = 9,
   hoverType               = 10,
+  manualMotorType         = 11,
 };
 
 /* ---===== 2 - Decoding functions =====--- */
@@ -480,6 +482,78 @@ static void positionDecoder(setpoint_t *setpoint, uint8_t type, const void *data
   setpoint->attitude.yaw = values->yaw;
 }
 
+/* manualMotorDecoder
+ *
+ * Direct (manual) override of the four servo/motor channels plus the propulsion
+ * ESC ("servo"), streamed on the setpoint channel. This is the "commander-fast"
+ * manual override: because it rides the fire-and-forget setpoint path (no
+ * per-write ACK, unlike the param-based motorPowerSet override), it stays as
+ * responsive as normal setpoint flight even at 100+ Hz.
+ *
+ * The raw values are stashed together with the arrival tick. The stabilizer
+ * polls crtpCommanderManualMotorGet() every 1 kHz loop and applies them directly
+ * to the outputs while they are fresh; a freshness timeout in the stabilizer
+ * reverts to the normal controller (and cuts propulsion) if the stream stops, so
+ * a stale command can never latch the motors on.
+ *
+ * Channel PWM values are 0..UINT16_MAX (same scale as motorPowerSet.* and
+ * servo.servoAngle).
+ */
+struct manualMotorPacket_s {
+  uint16_t m1;
+  uint16_t m2;
+  uint16_t m3;
+  uint16_t m4;
+  uint16_t servo;   // propulsion ESC channel
+} __attribute__((packed));
+
+static struct {
+  uint16_t m[4];
+  uint16_t servo;
+  uint32_t lastUpdateTick;
+  bool everReceived;
+} manualOverride;
+
+static void manualMotorDecoder(setpoint_t *setpoint, uint8_t type, const void *data, size_t datalen)
+{
+  const struct manualMotorPacket_s *values = data;
+
+  ASSERT(datalen == sizeof(struct manualMotorPacket_s));
+
+  manualOverride.m[0] = values->m1;
+  manualOverride.m[1] = values->m2;
+  manualOverride.m[2] = values->m3;
+  manualOverride.m[3] = values->m4;
+  manualOverride.servo = values->servo;
+  manualOverride.lastUpdateTick = xTaskGetTickCount();
+  manualOverride.everReceived = true;
+
+  // Leave the setpoint zeroed (the dispatcher memset it before calling us) so
+  // the normal controller path commands nothing; the stabilizer overwrites the
+  // motor/servo outputs directly from the raw values above.
+}
+
+/* Fetch the most recent manual-override command if it is still fresh.
+ * Returns true and fills motorsOut[4] + *servoOut when a command has been
+ * received within timeoutTicks; returns false otherwise (never received, or the
+ * stream has gone stale). */
+bool crtpCommanderManualMotorGet(uint16_t motorsOut[4], uint16_t *servoOut, uint32_t timeoutTicks)
+{
+  if (!manualOverride.everReceived) {
+    return false;
+  }
+  const uint32_t age = xTaskGetTickCount() - manualOverride.lastUpdateTick;
+  if (age > timeoutTicks) {
+    return false;
+  }
+  motorsOut[0] = manualOverride.m[0];
+  motorsOut[1] = manualOverride.m[1];
+  motorsOut[2] = manualOverride.m[2];
+  motorsOut[3] = manualOverride.m[3];
+  *servoOut = manualOverride.servo;
+  return true;
+}
+
  /* ---===== 3 - packetDecoders array =====--- */
 const static packetDecoder_t packetDecoders[] = {
   [stopType]                = stopDecoder,
@@ -493,6 +567,7 @@ const static packetDecoder_t packetDecoders[] = {
   [velocityWorldType]       = velocityDecoder,
   [zDistanceType]           = zDistanceDecoder,
   [hoverType]               = hoverDecoder,
+  [manualMotorType]         = manualMotorDecoder,
 };
 
 /* Decoder switch */
