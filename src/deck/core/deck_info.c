@@ -178,7 +178,12 @@ static void enumerateDecks(void)
 
   if (owScan(&nDecks))
   {
-    DECK_INFO_DBG_PRINT("Found %d deck memor%s.\n", nDecks, nDecks>1?"ies":"y");
+    // Printed unconditionally (not DECK_INFO_DBG_PRINT): without this, a scan
+    // that succeeds but finds nothing is silent in a non-DEBUG build, and is
+    // indistinguishable on the console from a deck whose driver simply never
+    // ran. "Found 0" means the 1-wire bus answered but no deck memory did,
+    // which points at the deck/connector rather than at the firmware.
+    DEBUG_PRINT("Found %d deck memor%s.\n", nDecks, nDecks == 1 ? "y" : "ies");
   } else {
     DEBUG_PRINT("Error scanning for deck memories, "
                 "no deck drivers will be initialised\n");
