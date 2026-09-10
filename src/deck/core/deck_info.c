@@ -241,7 +241,10 @@ static void enumerateDecks(void)
       if (!driver) {
         DEBUG_PRINT("WARNING: compile-time forced driver %s not found\n", deck_force);
       } else if (driver->init || driver->test) {
-        if (nDecks <= DECK_MAX_COUNT)
+        // '<', not '<=': the write below lands on deckInfos[nDecks - 1], so
+        // admitting nDecks == DECK_MAX_COUNT would store one past the end of
+        // a DECK_MAX_COUNT-element array.
+        if (nDecks < DECK_MAX_COUNT)
         {
           nDecks++;
           deckInfos[nDecks - 1].driver = driver;
