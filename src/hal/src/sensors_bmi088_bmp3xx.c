@@ -138,7 +138,12 @@ static bool accScaleFound = false;
 static uint32_t accScaleSumCount = 0;
 
 // Low Pass filtering
-#define GYRO_LPF_CUTOFF_FREQ  8
+// 80 Hz is the upstream default. This had been lowered to 8 Hz, which costs
+// ~28 ms of group delay and ~43 deg of phase at 4 Hz -- inside the fixed-wing
+// control bandwidth, where it eats phase margin the rate loop needs. Every
+// consumer of sensorData.gyro (estimator and rate PID alike) pays that lag,
+// so it cannot be tuned around downstream.
+#define GYRO_LPF_CUTOFF_FREQ  80
 #define ACCEL_LPF_CUTOFF_FREQ 30
 static lpf2pData accLpf[3];
 static lpf2pData gyroLpf[3];
