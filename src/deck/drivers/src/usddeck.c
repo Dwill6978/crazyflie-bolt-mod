@@ -450,10 +450,14 @@ TCHAR* f_gets_without_comments (
 
 static bool isInit = false;
 static bool initSuccess = false;
+/* Separate from isInit: guards the one-shot allocations below, which must not
+ * be repeated, while isInit tracks whether the card actually came up. */
+static bool setupDone = false;
 
 static void usdInit(DeckInfo *info)
 {
-  if (!isInit) {
+  if (!setupDone) {
+    setupDone = true;
     memoryRegisterHandler(&memDef);
 
     logFileMutex = xSemaphoreCreateMutex();
@@ -464,6 +468,7 @@ static void usdInit(DeckInfo *info)
     FRESULT mountResult = f_mount(&FatFs, "", 1);
     if (mountResult == FR_OK) {
       DEBUG_PRINT("mount SD-Card [OK].\n");
+      isInit = true;
 
       /* create usd-log task */
       xTaskCreate(usdLogTask, USDLOG_TASK_NAME,
@@ -491,7 +496,6 @@ static void usdInit(DeckInfo *info)
                   (unsigned int)sdSpiContext.cardType);
     }
   }
-  isInit = true;
 }
 
 static void usddeckWriteEventData(const usdLogEventConfig_t* cfg, const uint8_t* payload, uint8_t payloadSize)
