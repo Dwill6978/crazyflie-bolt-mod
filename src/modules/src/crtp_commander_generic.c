@@ -528,9 +528,24 @@ static void manualMotorDecoder(setpoint_t *setpoint, uint8_t type, const void *d
   manualOverride.lastUpdateTick = xTaskGetTickCount();
   manualOverride.everReceived = true;
 
-  // Leave the setpoint zeroed (the dispatcher memset it before calling us) so
-  // the normal controller path commands nothing; the stabilizer overwrites the
-  // motor/servo outputs directly from the raw values above.
+  // The dispatcher memset the setpoint before calling us, but an all-zero
+  // setpoint_t does NOT mean "command nothing": mode.roll/pitch/yaw == 0 is
+  // modeDisable, which controller_pid treats as *absolute attitude* mode with a
+  // target of 0 deg. While the airframe is being hand-flown under override that
+  // is a large, growing attitude error, so the attitude PID runs and dumps its
+  // (unclamped) output into rateDesired -- which is what the controller.rollRate
+  // / pitchRate log variables record. Interleaved with the ground station's
+  // zero-setpoint supervisor keepalive on the RPYT channel, it logs as a spike
+  // train on the commanded-rate traces even though the pilot commanded nothing.
+  //
+  // modeVelocity with a zero rate is the mode that actually means "command
+  // nothing": controller_pid overwrites rateDesired with setpoint->attitudeRate
+  // (zero, from the memset) and resets the attitude PID each tick, so the
+  // attitude integrator cannot wind up while the controller is bypassed and the
+  // handover back to setpoint flight starts from a clean state.
+  setpoint->mode.roll = modeVelocity;
+  setpoint->mode.pitch = modeVelocity;
+  setpoint->mode.yaw = modeVelocity;
 }
 
 /* Fetch the most recent manual-override command if it is still fresh.
