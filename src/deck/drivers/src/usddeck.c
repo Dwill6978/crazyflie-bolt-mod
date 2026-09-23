@@ -461,7 +461,8 @@ static void usdInit(DeckInfo *info)
     shutdownMutex = xSemaphoreCreateMutex();
 
     /* try to mount drives before creating the tasks */
-    if (f_mount(&FatFs, "", 1) == FR_OK) {
+    FRESULT mountResult = f_mount(&FatFs, "", 1);
+    if (mountResult == FR_OK) {
       DEBUG_PRINT("mount SD-Card [OK].\n");
 
       /* create usd-log task */
@@ -469,7 +470,25 @@ static void usdInit(DeckInfo *info)
                   USDLOG_TASK_STACKSIZE, NULL,
                   USDLOG_TASK_PRI, NULL);
     } else {
-      DEBUG_PRINT("mount SD-Card [FAIL].\n");
+      /* Upstream prints a single opaque line here, which cannot distinguish
+       * "the card never answered on MISO" from "the card came up fine but the
+       * filesystem could not be read". Those have completely different causes
+       * (wiring/power vs. SPI signal integrity or a bad FS), so report the
+       * three values that separate them:
+       *   fr=3  (FR_NOT_READY) + stat=0x01 + type=0x00
+       *       -> SD_disk_initialize() never identified a card. The card is not
+       *          driving MISO: check VCC/GND at the deck header, CS on IO4
+       *          (PC12) and the SCK/MISO/MOSI lines.
+       *   fr=13 (FR_NO_FILESYSTEM) or fr=1 (FR_DISK_ERR), stat=0, type!=0
+       *       -> the SPI link works at the 2 MHz init speed and the card was
+       *          identified, but sector reads at the 21 MHz run speed are
+       *          corrupt, or the card really is unformatted.
+       * type is the CT_* bitmask: 0x02=SDv1, 0x04=SDv2, 0x08=block addressed.
+       */
+      DEBUG_PRINT("mount SD-Card [FAIL] fr=%d stat=0x%02X type=0x%02X.\n",
+                  (int)mountResult,
+                  (unsigned int)SD_disk_status(&sdSpiContext),
+                  (unsigned int)sdSpiContext.cardType);
     }
   }
   isInit = true;
