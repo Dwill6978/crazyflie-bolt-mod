@@ -22,7 +22,14 @@
 
 CONFIG_PLATFORM_BOLT=y
 
-CONFIG_DECK_FORCE="bcServo:bcLoco"
+# bcLoco is deliberately NOT forced. The loco deck enumerates over 1-wire on
+# this board, so deck_info already appends bcLoco from the deck memory, and the
+# forced-driver loop in enumerateDecks does no de-duplication -- it appends
+# blindly. Forcing it as well registers the driver twice, both copies claim
+# IO_1/PC10/PC11, checkPeriphAndGpioConflicts sees the overlap and sets
+# count = 0, and *no* decks initialize at all. Forcing only bcServo lets
+# enumeration supply bcLoco exactly once.
+CONFIG_DECK_FORCE="bcServo"
 
 # Unchanged from bolt_defconfig. Leave CONFIG_DECK_LOCODECK_USE_ALT_PINS off:
 # it would move the loco IRQ onto IO2 (PB5), which is this airframe's ESC
