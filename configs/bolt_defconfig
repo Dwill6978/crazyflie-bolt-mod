@@ -1,6 +1,32 @@
+# Bolt 1.1 fixed-wing glider configuration.
+#
+# Generated with `make savedefconfig`, so this is the minimal delta against the
+# Kconfig defaults. Options the bolt platform already selects (brushless
+# ONESHOT125, BMI088 over SPI2, auto estimator/controller) are deliberately
+# absent rather than restated, so this file does not silently pin a value that
+# upstream later changes on purpose.
+#
+# Regenerate after `make menuconfig` with:
+#   make savedefconfig && cp build/defconfig configs/bolt_defconfig
+
 CONFIG_PLATFORM_BOLT=y
 
-CONFIG_ESTIMATOR_AUTO_SELECT=y
-CONFIG_CONTROLLER_AUTO_SELECT=y
+# The deck 1-wire memories do not enumerate on this airframe, so every deck
+# driver has to be named explicitly or it will never be initialised.
+# bcServo drives the ESC signal line; bcUSD is the flight-log SD card.
+CONFIG_DECK_FORCE="bcServo:bcUSD"
 
+# ESC signal on deck IO2 (PB5, TIM3_CH2). Do not enable
+# CONFIG_DECK_LOCODECK_USE_ALT_PINS while this is set: the loco deck would then
+# claim that same pin as its IRQ input against this PWM output.
+CONFIG_DECK_SERVO=y
+CONFIG_DECK_SERVO_USE_IO2=y
+
+CONFIG_DECK_LOCO_ALGORITHM_TDOA3=y
+CONFIG_DECK_LOCO_FULL_TX_POWER=y
+CONFIG_DECK_LOCO_LONGER_RANGE=y
+
+CONFIG_DECK_LOADCELL=y
+
+# Motors stay inert until explicitly armed.
 CONFIG_MOTORS_REQUIRE_ARMING=y
