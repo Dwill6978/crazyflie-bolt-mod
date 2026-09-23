@@ -1,0 +1,39 @@
+# Diagnostic build: probe the deck SPI1 bus with the loco deck driver.
+#
+# NOT a flight configuration. Identical to bolt_defconfig except that bcLoco is
+# forced in place of bcUSD.
+#
+# Why this tells us something bcUSD cannot. Both drivers sit on the same SPI1
+# (SCK PA5 / MISO PA6 / MOSI PA7) and the same deck VCC, but they use different
+# chip selects: bcUSD asserts IO4 (PC12), bcLoco asserts IO1 (PB8). The uSD
+# driver can only report "no card responded", which cannot distinguish a dead
+# bus from a dead CS line or a dead socket. locodeck reads the DW1000 device ID
+# and prints the raw 32-bit value, so the number itself names the fault:
+#
+#   0xdeca0130  bus is fine -- fault is isolated to PC12 or the SD socket
+#   0x00000000  MISO held low
+#   0xffffffff  MISO floating, nothing driving the bus
+#
+# Safe to run with no loco deck fitted: dwConfigure returns DW_ERROR_WRONG_ID,
+# locodeck prints the ID and returns with isInit false, and boot continues.
+#
+# Restore the flight firmware afterwards with:
+#   make clean && make bolt_defconfig && make -j4
+
+CONFIG_PLATFORM_BOLT=y
+
+CONFIG_DECK_FORCE="bcServo:bcLoco"
+
+# Unchanged from bolt_defconfig. Leave CONFIG_DECK_LOCODECK_USE_ALT_PINS off:
+# it would move the loco IRQ onto IO2 (PB5), which is this airframe's ESC
+# signal output, putting an input and a push-pull PWM output on one pin.
+CONFIG_DECK_SERVO=y
+CONFIG_DECK_SERVO_USE_IO2=y
+
+CONFIG_DECK_LOCO_ALGORITHM_TDOA3=y
+CONFIG_DECK_LOCO_FULL_TX_POWER=y
+CONFIG_DECK_LOCO_LONGER_RANGE=y
+
+CONFIG_DECK_LOADCELL=y
+
+CONFIG_MOTORS_REQUIRE_ARMING=y
