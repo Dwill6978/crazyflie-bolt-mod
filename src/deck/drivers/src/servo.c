@@ -40,6 +40,7 @@
 #include <inttypes.h>
 #include "motors.h"
 #include "param.h"
+#include "log.h"
 #include "deck.h"
 
 static uint16_t servo_MIN_us = 125;
@@ -230,9 +231,18 @@ void servoSetAngle(uint16_t angle)
     servoSetAnglePwm(ratio);
   }
   
-  //#ifdef DEBUG_SERVO
+  // Keep this behind DEBUG_SERVO. servoSetAngle() is reachable from the
+  // servo.servoAngle PARAM CALLBACK, so with the guard commented out every param
+  // write emitted a console line back over the radio. The ground station writes
+  // that param to drive the propulsion ESC, so the print rate tracks the throttle
+  // update rate -- tens to hundreds of lines per second, each one a CRTP console
+  // packet competing with telemetry on the same link. That is what produced the
+  // "WARNING: LOG packets drop detected" storm. The two hot paths that update the
+  // servo every control cycle (servoSetAngleFast, servoFailsafeIdle) already
+  // avoid printing for exactly this reason; this one was the hole left open.
+  #ifdef DEBUG_SERVO
     DEBUG_PRINT("Set Ratio: %u /65535 \n", angle);
-  //#endif
+  #endif
 }
 
 uint16_t saturateAngle(uint16_t angle)
@@ -365,3 +375,31 @@ PARAM_ADD_WITH_CALLBACK(PARAM_UINT8 | PARAM_PERSISTENT, signalMode, &servo_signa
 PARAM_ADD(PARAM_UINT8 | PARAM_RONLY, signalModeActive, &servo_signal_mode_active)
 
 PARAM_GROUP_STOP(servo)
+
+/**
+ * "Servo" deck telemetry
+ */
+LOG_GROUP_START(servo)
+
+/**
+ * @brief Angle last applied to the propulsion output, 0..65535
+ *
+ * This exists so the ground station can log what the DECK did rather than what
+ * the host asked for. servo_cmd in the host's Motor.csv is the host's own
+ * last_servo_value, so it can never disagree with the command and can never
+ * reveal a stalled param queue, a dropped write or a failsafe idle. This one
+ * can: it is written by the param framework before servoAngleCallBack runs, by
+ * servoSetAngleFast() on the streamed override path, and by
+ * servoFailsafeIdle() when the link drops -- i.e. every route that reaches the
+ * timer. Comparing the two traces on one time axis turns "the motor lags the
+ * throttle" into a measurement of WHERE the lag is: host-side queueing if
+ * servo.angle trails servo_cmd, ESC/motor if they agree and the RPM still
+ * lags.
+ *
+ * Note this is the commanded ratio, not the CCR actually in the timer; the
+ * conversion (motorsBLConv16ToBits) quantises to 3231 steps. That matters for
+ * a resolution argument but not for a latency one.
+ */
+LOG_ADD(LOG_UINT16, angle, &s_servo_angle)
+
+LOG_GROUP_STOP(servo)
