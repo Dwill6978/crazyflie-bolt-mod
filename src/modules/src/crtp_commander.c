@@ -32,6 +32,9 @@
 #include "commander.h"
 #include "crtp.h"
 
+#include "FreeRTOS.h"
+#include "task.h"
+
 
 static bool isInit;
 
@@ -81,6 +84,7 @@ enum crtpSetpointGenericChannel {
 /* ---===== 1 - metaCommand_e enum =====--- */
 enum metaCommand_e {
   metaNotifySetpointsStop = 0,
+  metaPropulsionSet       = 1,
   nMetaCommands,
 };
 
@@ -102,9 +106,85 @@ void notifySetpointsStopDecoder(const void *data, size_t datalen)
   commanderRelaxPriority();
 }
 
+/* propulsionSet meta-command: fixed-wing propulsion (ESC) throttle, streamed.
+ *
+ * WHY THIS IS A META-COMMAND AND NOT A GENERIC SETPOINT TYPE
+ *
+ * On this airframe M1-M4 are control surfaces and propulsion is a separate ESC
+ * on the servo deck, so throttle is not part of the attitude setpoint at all.
+ * Before this existed, normal (non-override) flight drove the ESC by writing the
+ * servo.servoAngle PARAM, which is request/response -- every update is acked one
+ * at a time, so the host had to coalesce and slew-limit throttle moves and the
+ * motor still ran behind the stick.
+ *
+ * The obvious fix was a new type on the generic SETPOINT channel next to
+ * manualMotorType. That is a trap: crtpCommanderGenericDecodeSetpoint() does
+ * memset(setpoint, 0, ...) before dispatching, and the caller then pushes the
+ * result with commanderSetSetpoint(). A throttle packet on that channel would
+ * therefore REPLACE the rate setpoint with an all-zero one. Interleaved with the
+ * ground station's ~100 Hz RPYT rate stream, every other command the controller
+ * saw would be a zero -- halving the effective commanded rate and injecting a
+ * square-wave disturbance at half the stream rate. Correct for manual override,
+ * where the controller output is discarded anyway; wrong for normal flight.
+ *
+ * Channel 1 is explicitly documented above as the home for commands that are
+ * "unrelated to streaming generic setpoint control modes". It does not touch the
+ * setpoint and does not call commanderSetSetpoint, so throttle and attitude stay
+ * independent -- which is what they physically are on a fixed wing.
+ *
+ * Deliberately NOT a keepalive: a propulsion packet does not refresh the
+ * commander priority, so a throttle stream on its own can never hold the
+ * aircraft "alive". The RPYT setpoint stream remains the only keepalive, and
+ * this cache carries its own freshness timeout (see crtpCommanderPropulsionGet).
+ *
+ * esc is 0..UINT16_MAX, the same scale as servo.servoAngle and motorPowerSet.*.
+ */
+struct propulsionSetPacket {
+  uint16_t esc;
+} __attribute__((packed));
+
+static struct {
+  uint16_t esc;
+  uint32_t lastUpdateTick;
+  bool everReceived;
+} propulsionStream;
+
+void propulsionSetDecoder(const void *data, size_t datalen)
+{
+  const struct propulsionSetPacket *values = data;
+
+  ASSERT(datalen == sizeof(struct propulsionSetPacket));
+
+  propulsionStream.esc = values->esc;
+  propulsionStream.lastUpdateTick = xTaskGetTickCount();
+  propulsionStream.everReceived = true;
+}
+
+/* Fetch the most recent streamed propulsion command if it is still fresh.
+ *
+ * Returns false when no propulsion packet has EVER arrived, which is what keeps
+ * the servo.servoAngle param path working untouched as a fallback: a host that
+ * never streams must not be driven to idle by the stabilizer on every tick, or
+ * it would fight its own param writes. The stabilizer therefore only cuts
+ * propulsion on the fresh->stale TRANSITION, not on permanent absence.
+ */
+bool crtpCommanderPropulsionGet(uint16_t *escOut, uint32_t timeoutTicks)
+{
+  if (!propulsionStream.everReceived) {
+    return false;
+  }
+  const uint32_t age = xTaskGetTickCount() - propulsionStream.lastUpdateTick;
+  if (age > timeoutTicks) {
+    return false;
+  }
+  *escOut = propulsionStream.esc;
+  return true;
+}
+
  /* ---===== packetDecoders array =====--- */
 const static metaCommandDecoder_t metaCommandDecoders[] = {
   [metaNotifySetpointsStop] = notifySetpointsStopDecoder,
+  [metaPropulsionSet]       = propulsionSetDecoder,
 };
 
 /* Decoder switch */

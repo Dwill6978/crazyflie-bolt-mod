@@ -122,6 +122,17 @@ static uint8_t invM4 = 1;
 static uint16_t manualOverrideTimeoutMs = 500;
 static uint8_t manualOverrideActive = 0;
 
+// Streamed propulsion throttle in NORMAL flight (metaPropulsionSet meta-command
+// on generic-setpoint channel 1). Same freshness contract as the manual
+// override, but it drives ONLY the ESC and never the surfaces. The timeout is
+// shorter than the override's 500 ms because this one is the propulsion stream
+// in ordinary flight: if the host stops talking, a spinning prop should stop
+// sooner than a servo needs to be released. propulsionStreamActive is a
+// read-only log flag, and doubles as the latch that decides whether a stale
+// stream should cut propulsion -- see controlMotors().
+static uint16_t propulsionTimeoutMs = 250;
+static uint8_t propulsionStreamActive = 0;
+
 // For scratch storage - never logged or passed to other subsystems.
 static setpoint_t tempSetpoint;
 
@@ -388,6 +399,7 @@ static void controlMotors(const control_t* control, int testVar) {
   // output, which with a neutral setpoint damps the aircraft into a glide).
   uint16_t manM[4];
   uint16_t manServo;
+  uint16_t propEsc;
   if (crtpCommanderManualMotorGet(manM, &manServo, M2T(manualOverrideTimeoutMs))) {
     motorPwm.motors.m1 = manM[0];
     motorPwm.motors.m2 = manM[1];
@@ -397,13 +409,32 @@ static void controlMotors(const control_t* control, int testVar) {
 #ifdef CONFIG_DECK_SERVO
     servoSetAngleFast(manServo);
 #endif
+  } else if (crtpCommanderPropulsionGet(&propEsc, M2T(propulsionTimeoutMs))) {
+    // Normal flight with a streamed throttle: drive the propulsion ESC from the
+    // fire-and-forget meta-command at the full loop rate, and leave m1-m4 as the
+    // controller mixed them. This is the fast route the surfaces always had and
+    // the ESC did not -- the old path was a servo.servoAngle param write, which
+    // is acked per update and put the motor behind the stick.
+    //
+    // Checked AFTER manual override on purpose: override is the more invasive
+    // mode and owns every output while it is live, so a throttle stream left
+    // running cannot contend with it for the ESC.
+    propulsionStreamActive = 1;
+#ifdef CONFIG_DECK_SERVO
+    servoSetAngleFast(propEsc);
+#endif
   } else {
-    if (manualOverrideActive) {
+    // Cut propulsion only on the fresh->stale TRANSITION of whichever stream was
+    // driving it. A host that never streams at all (throttle still on the
+    // servo.servoAngle param path) leaves both latches clear, so this branch
+    // does nothing and the param writes are not fought every tick.
+    if (manualOverrideActive || propulsionStreamActive) {
 #ifdef CONFIG_DECK_SERVO
       servoFailsafeIdle();  // stream went stale: cut propulsion immediately
 #endif
     }
     manualOverrideActive = 0;
+    propulsionStreamActive = 0;
   }
 
   setMotorRatios(&motorPwm);
@@ -704,6 +735,20 @@ PARAM_GROUP_START(fwManual)
 PARAM_ADD(PARAM_UINT16 | PARAM_PERSISTENT, timeoutMs, &manualOverrideTimeoutMs)
 PARAM_GROUP_STOP(fwManual)
 
+/**
+ * Streamed fixed-wing propulsion throttle for normal flight. See
+ * propulsionSetDecoder in crtp_commander.c.
+ */
+PARAM_GROUP_START(fwProp)
+/**
+ * @brief Freshness timeout for streamed propulsion commands [ms]. If no
+ * propulsion packet arrives within this window the stabilizer cuts the ESC to
+ * idle -- but only if it was being driven by the stream in the first place, so
+ * the servo.servoAngle param fallback is unaffected. (Default: 250)
+ */
+PARAM_ADD(PARAM_UINT16 | PARAM_PERSISTENT, timeoutMs, &propulsionTimeoutMs)
+PARAM_GROUP_STOP(fwProp)
+
 
 /**
  * Log group for the current controller target
@@ -866,6 +911,14 @@ LOG_ADD(LOG_UINT32, intToOut, &inToOutLatency)
  * @brief 1 while a fresh streamed manual override command is driving the outputs
  */
 LOG_ADD(LOG_UINT8, manualOvr, &manualOverrideActive)
+/**
+ * @brief 1 while a fresh streamed propulsion command is driving the ESC
+ *
+ * Log this next to servo.angle to tell the two throttle routes apart in the
+ * flight data: 1 means the fast streamed path, 0 with a moving servo.angle
+ * means the servo.servoAngle param fallback.
+ */
+LOG_ADD(LOG_UINT8, propStream, &propulsionStreamActive)
 LOG_GROUP_STOP(stabilizer)
 
 /**

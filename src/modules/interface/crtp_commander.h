@@ -49,6 +49,24 @@ void crtpCommanderGenericDecodeSetpoint(setpoint_t *setpoint, CRTPPacket *pk);
  */
 bool crtpCommanderManualMotorGet(uint16_t motorsOut[4], uint16_t *servoOut, uint32_t timeoutTicks);
 
+/**
+ * @brief Fetch the latest streamed fixed-wing propulsion (ESC) command.
+ *
+ * Normal-flight counterpart to crtpCommanderManualMotorGet: drives ONLY the
+ * propulsion ESC and leaves M1-M4 (the control surfaces) to the controller mix.
+ * Fed by the metaPropulsionSet meta-command on generic-setpoint channel 1 -- see
+ * the long rationale on propulsionSetDecoder in crtp_commander.c for why this is
+ * a meta-command rather than a setpoint type.
+ *
+ * Returns false if a propulsion packet has never been received, so a host that
+ * drives the ESC the old way (servo.servoAngle param writes) is left alone.
+ *
+ * @param escOut       filled with the propulsion ESC PWM value (0..UINT16_MAX)
+ * @param timeoutTicks freshness window; a command older than this is ignored
+ * @return true if a fresh command is available (escOut valid), false otherwise
+ */
+bool crtpCommanderPropulsionGet(uint16_t *escOut, uint32_t timeoutTicks);
+
 float getCPPMRollScale();
 float getCPPMRollRateScale();
 float getCPPMPitchScale();
