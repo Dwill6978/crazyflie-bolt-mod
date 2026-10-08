@@ -895,8 +895,16 @@ void logRunBlock(void * arg)
     {
       if (blk->droppedPackets++ % 100 == 0)
       {
-        DEBUG_PRINT("WARNING: LOG packets drop detected (%lu packets lost)\n",
-                    blk->droppedPackets);
+        // Must fit in ONE CRTP packet (CRTP_MAX_DATA_SIZE = 30 bytes incl. the
+        // newline), and that is load-bearing rather than cosmetic. consolePutchar
+        // only appends while !messageSendingIsPending; a longer line fills the
+        // 30-byte buffer mid-message, triggers a send, and this warning fires
+        // exactly when the CRTP TX queue is full -- so that send fails, pending
+        // stays set, and the remainder of the line is dropped on the floor. The
+        // old 51-byte message therefore always arrived cut off at "...drop dete",
+        // or mangled by addBufferFullMarker's "<F>" overwrite.
+        // Budget: 18 chars + 10 digits (UINT32_MAX) + '\n' = 29 <= 30.
+        DEBUG_PRINT("WARN: LOG TX drop %lu\n", blk->droppedPackets);
       }
     }
   }
