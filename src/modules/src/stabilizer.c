@@ -99,8 +99,19 @@ static uint16_t trimYaw   = 32767;
 
 // Fixed-wing servo mixer map: which control surface each motor channel (M1-M4)
 // drives. 0 = unused (held at hardware center), 1 = roll/aileron,
-// 2 = pitch/elevator, 3 = yaw/rudder. Defaults reproduce the legacy hardcoded
-// mixer (M1/M4 = ailerons, M2 = elevator, M3 = rudder).
+// 2 = pitch/elevator, 3 = yaw/rudder, 4 = propulsion throttle. Defaults
+// reproduce the legacy hardcoded mixer (M1/M4 = ailerons, M2 = elevator,
+// M3 = rudder) -- no channel is propulsion unless the pilot assigns one, so
+// this change is inert on an unconfigured deck.
+//
+// Code 4 exists because the four M* JST connectors already emit textbook
+// standard PWM (1.000-2.000 ms at 50.0 Hz, push-pull, non-inverted -- see
+// MOTORS_BL_* in motors.h), while the servo-deck pin that carries propulsion
+// today is OneShot125 (125-250 us at 2 kHz). An ESC that wants standard PWM
+// therefore needs no retiming at all, just a different connector. Which
+// connector is a runtime param, not a build option, so the throttle can be
+// moved between JSTs without a reflash.
+#define SURFACE_PROPULSION 4
 static uint8_t surfM1 = 1;
 static uint8_t surfM2 = 2;
 static uint8_t surfM3 = 3;
@@ -132,6 +143,24 @@ static uint8_t manualOverrideActive = 0;
 // stream should cut propulsion -- see controlMotors().
 static uint16_t propulsionTimeoutMs = 250;
 static uint8_t propulsionStreamActive = 0;
+
+// Throttle value a SURFACE_PROPULSION channel holds when nothing is streaming:
+// at boot, between sessions, and the instant a stream goes stale. 0 maps to the
+// minimum pulse the M* timers produce (1.000 ms), which a standard-PWM ESC reads
+// as closed throttle.
+//
+// This is a parameter of the stabilizer rather than a reuse of the deck's
+// servo.servoIdle for two reasons. The deck param describes the deck pin and is
+// compiled out with CONFIG_DECK_SERVO, which would silently take the idle with
+// it; and an ESC on an M* connector may well want a different closed-throttle
+// value than whatever the deck pin was calibrated to.
+//
+// It matters more than an idle value normally would because there is no arming
+// gate anywhere in this path -- motorsSetRatio() converts and writes whatever it
+// is handed, and the stabilizer's gate is literally `if (true)`. Nothing
+// downstream will refuse a throttle, so "off unless commanded" has to be
+// structural here.
+static uint16_t propIdle = 0;
 
 // For scratch storage - never logged or passed to other subsystems.
 static setpoint_t tempSetpoint;
@@ -361,7 +390,8 @@ static int32_t toServoPwm(const int16_t axisCmd, const int8_t axisSign, const ui
 
 // Resolve one motor channel's servo PWM from its assigned control surface and
 // optional per-channel invert. Surface codes match fwSurfMap.* params:
-//   0 = unused, 1 = roll/aileron, 2 = pitch/elevator, 3 = yaw/rudder.
+//   0 = unused, 1 = roll/aileron, 2 = pitch/elevator, 3 = yaw/rudder,
+//   4 = propulsion throttle.
 static int32_t channelServoPwm(const control_t* control, const uint8_t surface, const uint8_t invert)
 {
   int16_t axisCmd;
@@ -371,6 +401,18 @@ static int32_t channelServoPwm(const control_t* control, const uint8_t surface, 
     case 1:  axisCmd = control->roll;  axisSign = servoRollSign;  trim = trimRoll;  break;
     case 2:  axisCmd = control->pitch; axisSign = servoPitchSign; trim = trimPitch; break;
     case 3:  axisCmd = control->yaw;   axisSign = servoYawSign;   trim = trimYaw;   break;
+    case SURFACE_PROPULSION:
+      // Throttle is not a surface: it has no trim to sit around, no sign to
+      // reverse, and no controller axis feeding it. controlMotors() overwrites
+      // this channel with the live throttle further down -- idle here is the
+      // value that survives if nothing is streaming.
+      //
+      // Returning propIdle rather than falling through to the default below is
+      // the whole safety argument for this case existing. The default is
+      // UINT16_MAX/2, which on these timers is a 1.5 ms pulse: dead centre for
+      // a servo, and roughly half throttle for an ESC. A throttle channel must
+      // never be able to reach that line.
+      return (int32_t)propIdle;
     default: return (int32_t)UINT16_MAX / 2;  // unused: hold at hardware center
   }
   if (invert) {
@@ -400,11 +442,17 @@ static void controlMotors(const control_t* control, int testVar) {
   uint16_t manM[4];
   uint16_t manServo;
   uint16_t propEsc;
+  // The throttle this tick, for any channel mapped to SURFACE_PROPULSION.
+  // Initialised to idle so that every path which does not explicitly set it --
+  // including the stale-stream else branch below -- cuts the motor by default
+  // rather than by remembering to.
+  uint16_t propOut = propIdle;
   if (crtpCommanderManualMotorGet(manM, &manServo, M2T(manualOverrideTimeoutMs))) {
     motorPwm.motors.m1 = manM[0];
     motorPwm.motors.m2 = manM[1];
     motorPwm.motors.m3 = manM[2];
     motorPwm.motors.m4 = manM[3];
+    propOut = manServo;
     manualOverrideActive = 1;
 #ifdef CONFIG_DECK_SERVO
     servoSetAngleFast(manServo);
@@ -419,6 +467,7 @@ static void controlMotors(const control_t* control, int testVar) {
     // Checked AFTER manual override on purpose: override is the more invasive
     // mode and owns every output while it is live, so a throttle stream left
     // running cannot contend with it for the ESC.
+    propOut = propEsc;
     propulsionStreamActive = 1;
 #ifdef CONFIG_DECK_SERVO
     servoSetAngleFast(propEsc);
@@ -436,6 +485,22 @@ static void controlMotors(const control_t* control, int testVar) {
     manualOverrideActive = 0;
     propulsionStreamActive = 0;
   }
+
+  // Route the throttle onto whichever M* JST the pilot assigned to it. Done
+  // AFTER the override/stream branch on purpose: manual override writes raw
+  // values into all four channels, and on a propulsion channel those raw values
+  // are a surface command being applied to an ESC. Writing here means the
+  // throttle channel always carries throttle, in every mode, and the only way
+  // to command it is the throttle command.
+  //
+  // Not guarded by CONFIG_DECK_SERVO -- that is the point of the feature. An
+  // M* connector needs no servo deck, so this path has to keep working with the
+  // deck compiled out. With the deck present both outputs are driven and either
+  // can be used; the one that is not wired is simply ignored.
+  if (surfM1 == SURFACE_PROPULSION) { motorPwm.motors.m1 = propOut; }
+  if (surfM2 == SURFACE_PROPULSION) { motorPwm.motors.m2 = propOut; }
+  if (surfM3 == SURFACE_PROPULSION) { motorPwm.motors.m3 = propOut; }
+  if (surfM4 == SURFACE_PROPULSION) { motorPwm.motors.m4 = propOut; }
 
   setMotorRatios(&motorPwm);
   if (testVar%1000 == 0) {
@@ -661,23 +726,28 @@ PARAM_GROUP_STOP(fwServo)
 /**
  * Fixed-wing servo mixer map: assign each motor channel (M1-M4) to a control
  * surface and optionally reverse its direction. Surface codes:
- *   0 = unused, 1 = roll/aileron, 2 = pitch/elevator, 3 = yaw/rudder.
+ *   0 = unused, 1 = roll/aileron, 2 = pitch/elevator, 3 = yaw/rudder,
+ *   4 = propulsion throttle (standard PWM, 1.0-2.0 ms at 50 Hz on the M* JST).
+ *
+ * Assigning 4 moves the throttle onto that JST connector. It is a live param,
+ * so the throttle can be relocated between connectors without a reflash -- and
+ * more than one channel may carry it if two ESCs need the same signal.
  */
 PARAM_GROUP_START(fwSurfMap)
 /**
- * @brief M1 control-surface assignment (0=unused,1=aileron,2=elevator,3=rudder) (Default: 1)
+ * @brief M1 assignment (0=unused,1=aileron,2=elevator,3=rudder,4=throttle) (Default: 1)
  */
 PARAM_ADD(PARAM_UINT8 | PARAM_PERSISTENT, m1Surf, &surfM1)
 /**
- * @brief M2 control-surface assignment (0=unused,1=aileron,2=elevator,3=rudder) (Default: 2)
+ * @brief M2 assignment (0=unused,1=aileron,2=elevator,3=rudder,4=throttle) (Default: 2)
  */
 PARAM_ADD(PARAM_UINT8 | PARAM_PERSISTENT, m2Surf, &surfM2)
 /**
- * @brief M3 control-surface assignment (0=unused,1=aileron,2=elevator,3=rudder) (Default: 3)
+ * @brief M3 assignment (0=unused,1=aileron,2=elevator,3=rudder,4=throttle) (Default: 3)
  */
 PARAM_ADD(PARAM_UINT8 | PARAM_PERSISTENT, m3Surf, &surfM3)
 /**
- * @brief M4 control-surface assignment (0=unused,1=aileron,2=elevator,3=rudder) (Default: 1)
+ * @brief M4 assignment (0=unused,1=aileron,2=elevator,3=rudder,4=throttle) (Default: 1)
  */
 PARAM_ADD(PARAM_UINT8 | PARAM_PERSISTENT, m4Surf, &surfM4)
 /**
@@ -747,6 +817,13 @@ PARAM_GROUP_START(fwProp)
  * the servo.servoAngle param fallback is unaffected. (Default: 250)
  */
 PARAM_ADD(PARAM_UINT16 | PARAM_PERSISTENT, timeoutMs, &propulsionTimeoutMs)
+/**
+ * @brief Throttle held by an fwSurfMap channel set to 4 when nothing is
+ * streaming -- at boot and the moment a stream goes stale. 0 = minimum pulse
+ * (1.000 ms), which a standard-PWM ESC reads as closed throttle. Raise only if
+ * your ESC needs a higher value to recognise idle. (Default: 0)
+ */
+PARAM_ADD(PARAM_UINT16 | PARAM_PERSISTENT, idle, &propIdle)
 PARAM_GROUP_STOP(fwProp)
 
 
