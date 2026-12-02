@@ -8,11 +8,25 @@
 # chip selects: bcUSD asserts IO4 (PC12), bcLoco asserts IO1 (PB8). The uSD
 # driver can only report "no card responded", which cannot distinguish a dead
 # bus from a dead CS line or a dead socket. locodeck reads the DW1000 device ID
-# and prints the raw 32-bit value, so the number itself names the fault:
+# and prints the raw 32-bit value:
 #
 #   0xdeca0130  bus is fine -- fault is isolated to PC12 or the SD socket
-#   0x00000000  MISO held low
-#   0xffffffff  MISO floating, nothing driving the bus
+#   0x00000000  the DW1000 did not respond (see below)
+#
+# Do not read more into 0x00000000 than that. deck_spi.c configures MISO (PA6)
+# with GPIO_PuPd_DOWN in the default build -- the internal pull-down is only
+# swapped for a pull-up under DECK_SPI_MODE3 -- so an undriven MISO reads back
+# as all zeros. 0x00000000 is therefore the generic "nothing answered"
+# signature, and 0xffffffff is effectively unreachable. Neither value tells you
+# whether the line was actively held low or merely floating. An earlier version
+# of this comment listed those as two distinguishable faults; that was wrong.
+#
+# What does narrow it is the deck ID chip. The Bitcraze deck memory is a DS28E05
+# 1-Wire EEPROM, parasitically powered from its own data line, so "Found 1 deck
+# memory" proves only OW_DATA and GND continuity -- it does NOT prove that deck
+# VCC is present. "OW enumerates but SPI reads all zeros" is consequently the
+# textbook unpowered-peripheral signature, and the cheapest next step is to
+# measure ~3.0 V on the deck header VCC pin rather than change any firmware.
 #
 # Safe to run with no loco deck fitted: dwConfigure returns DW_ERROR_WRONG_ID,
 # locodeck prints the ID and returns with isInit false, and boot continues.
