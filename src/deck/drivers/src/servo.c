@@ -93,6 +93,36 @@ static void servoSignalModeApply(void)
 
 static void servoSetAnglePwm(uint16_t ratio)
 {
+  // Guard the only dereference of servoMap in this driver. servoMap is NULL
+  // until servoMapInit() runs, and servoMapInit() only runs if this deck is
+  // actually loaded -- which, because servo_deck has .vid/.pid = 0x00 and so
+  // cannot be enumerated over 1-wire, happens *only* via CONFIG_DECK_FORCE.
+  // Clearing that string while leaving CONFIG_DECK_SERVO=y therefore compiles
+  // the stabilizer's call sites in (they are gated on the config symbol, not
+  // on runtime init) with no initialised servoMap behind them.
+  //
+  // That is not a benign NULL deref on this part. Address 0x00000000 is
+  // aliased to main flash on the STM32F405, so loading servoMap->setCompare
+  // returns a word of the vector table (~offset 0x4C) instead of faulting.
+  // Every vector in that region is a weak alias to Default_Handler, which is
+  // "b Infinite_Loop" -- so this line became a call into an infinite loop from
+  // the stabilizer task at priority 5, starving the syslink task at priority 3
+  // until its 8-deep RX queue overflowed and tripped ASSERT(0) in
+  // uart_syslink.c. The console then blamed the syslink queue, four priority
+  // levels away from the actual cause, and the assert record failed the next
+  // boot's self test, so the failure regenerated on every power cycle.
+  //
+  // Guarding here rather than in the three public entry points is deliberate:
+  // this is the single point of dereference, so it also covers
+  // servoSetAngleDshot()'s fallback and any future caller. Guarding on
+  // servoMap rather than isInit is also deliberate -- servoInit() emits the
+  // first idle pulse at servoSetAngle() *before* setting isInit, and an isInit
+  // guard would silently swallow it. A BLHeli_S ESC waits for that pulse to
+  // arm, so suppressing it would trade a crash for a motor that never starts.
+  if (!servoMap) {
+    return;
+  }
+
   servoMap->setCompare(servoMap->tim, motorsBLConv16ToBits(ratio));
 }
 
